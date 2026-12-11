@@ -42,7 +42,7 @@ ISCC.exe installer\guatnet.iss        # 输出到 dist\
   - `go a.daemon()`：探测 → 认证 → 保活循环
   - `go runUI()`：`runtime.LockOSThread` 后创建 WebView2 窗口（窗口与消息循环必须同线程）
 - 启动时用 `Local\GuatNet-single-instance` 命名互斥量保证单实例（`singleinstance_windows.go`），第二个实例会把已有窗口叫到前台后退出
-- 启动约 30 秒后在后台检查一次 GitHub Release（`update.go`），失败静默；启动自动检查发现新版时前端弹一次窗（每次启动最多一次），手动检查只更新关于页；用户确认后应用内下载 setup 并启动安装程序，不打开浏览器
+- 启动约 3 秒后在后台检查一次 GitHub Release（`update.go`），失败静默；启动自动检查发现新版时前端弹一次窗（每次启动最多一次），手动检查只更新关于页；用户确认后应用内下载 setup 并启动安装程序，不打开浏览器
 - 前端是单文件 `ui/index.html`，无构建步骤、无 npm 依赖
 - 跨线程共享状态只有两处，新增共享数据必须走锁：
   - `App.cfg`（`sync.RWMutex`，`Config()` / `setConfig()`）
@@ -73,6 +73,7 @@ ISCC.exe installer\guatnet.iss        # 输出到 dist\
 - **参数顺序有坑**：`DDDDD`、`upass` 必须排在 `0MKKey` 之前，否则服务端返回 203
 - 响应用正则从 JSONP 取 `result`/`msg`：`result=1`、msg 含「成功」或「已在线」都算成功
 - 探测**不用** `generate_204`：连手机热点也会返回 204，会被误判成已联网。改为请求网关首页，用页面里的 `uid`（或注销页标题）判断会话，得到三态：`campusUnreachable` / `campusLoggedOut` / `campusLoggedIn`
+- **会话账号核对**（`account.go`）：门户首页的 `uid` 就是会话账号。`campusLoggedIn` 时用 `sessionMismatch()` 和配置账号比对（去空白、忽略大小写、丢掉 `@` 后缀）；不一致只提示不自动顶号：状态卡变黄、打码显示他人账号、前端每次启动弹一次确认框，用户点「用本机账号重新认证」才走 `Force()`。提交认证后 `mismatchGrace=30s` 内不判定不一致，避免门户还没刷新就误报
 - 门户对短时间重复登录会强制注销并冷却，因此：
   - `minLoginGap=45s` 内不重复提交认证
   - 认证成功后要等门户生效（`verifyTries × verifyGap`）再下结论，期间探测失败不代表认证失败

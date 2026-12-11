@@ -164,9 +164,13 @@ func (a *App) CheckForUpdate(manual bool) {
 	}()
 }
 
+// startupUpdateDelay 启动后多久查一次更新。
+// 只等 3 秒：够窗口初始化，又能让用户在还盯着屏幕时就看到提示。
+const startupUpdateDelay = 3 * time.Second
+
 // scheduleStartupUpdateCheck 启动后查一次，不轮询、不重试。
 func (a *App) scheduleStartupUpdateCheck() {
-	time.Sleep(30 * time.Second)
+	time.Sleep(startupUpdateDelay)
 	a.CheckForUpdate(false)
 }
 

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -21,9 +22,11 @@ const (
 )
 
 type probeResult struct {
-	state  campusState
-	ip     string // 门户看到的本机 IP
-	detail string // 给人看的原因
+	state campusState
+	ip    string // 门户看到的本机 IP
+	uid   string // 门户会话账号，只用于和配置比对，不直接进日志或界面
+	// detail 是给人看的原因，不能带 uid（学号）
+	detail string
 }
 
 type prober struct {
@@ -62,22 +65,14 @@ func (p *prober) check() probeResult {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	page := string(body) // 页面是 GBK，但下面要匹配的都是 ASCII 片段
 
-	r := probeResult{state: campusLoggedOut}
-
-	if m := reV4.FindStringSubmatch(page); len(m) == 2 {
-		r.ip = m[1]
-	}
+	uid, ip := parsePortalPage(page)
+	r := probeResult{state: campusLoggedOut, uid: uid, ip: ip}
 
 	// 门户用 uid 表示当前会话：有值说明已登录
-	uid := ""
-	if m := reUID.FindStringSubmatch(page); len(m) == 2 {
-		uid = m[1]
-	}
-
 	switch {
 	case uid != "":
 		r.state = campusLoggedIn
-		r.detail = "已认证" // 不把 uid（学号）写进日志
+		r.detail = "已认证" // uid（学号）交给调用方比对，不进日志
 	case isLogoutPage(page):
 		// 有些版本不返回 uid，但页面是注销页，说明也是在线
 		r.state = campusLoggedIn
@@ -87,6 +82,18 @@ func (p *prober) check() probeResult {
 		r.detail = "在校园网，但还没有认证"
 	}
 	return r
+}
+
+// parsePortalPage 从门户首页里提取会话账号（uid）和本机 IP。
+// 抽成纯函数是为了能直接拿页面片段做单测，不必起 HTTP。
+func parsePortalPage(page string) (uid, ip string) {
+	if m := reV4.FindStringSubmatch(page); len(m) == 2 {
+		ip = m[1]
+	}
+	if m := reUID.FindStringSubmatch(page); len(m) == 2 {
+		uid = strings.TrimSpace(m[1])
+	}
+	return uid, ip
 }
 
 func isLogoutPage(page string) bool {

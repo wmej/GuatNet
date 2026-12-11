@@ -28,7 +28,10 @@ type AppState struct {
 	onlineSince time.Time
 	reconnects  int
 	lastError   string
-	logs        []string
+	// sessionOther 非空表示"网络是通的，但会话属于别的账号"（已打码）。
+	// 和 lastError 分开存：在线时 setStatus 会清 lastError。
+	sessionOther string
+	logs         []string
 
 	autoStart   bool
 	autoStartAt time.Time
@@ -76,6 +79,13 @@ func (s *AppState) setStatus(st Status) {
 func (s *AppState) setError(msg string) {
 	s.mu.Lock()
 	s.lastError = msg
+	s.mu.Unlock()
+}
+
+// setSessionOther 记录"当前会话属于别的账号"，空串表示会话正常或没有会话。
+func (s *AppState) setSessionOther(masked string) {
+	s.mu.Lock()
+	s.sessionOther = masked
 	s.mu.Unlock()
 }
 
@@ -218,6 +228,7 @@ type uiState struct {
 	UptimeSec       int64    `json:"uptimeSec"`
 	Reconnects      int      `json:"reconnects"`
 	LastError       string   `json:"lastError"`
+	SessionOther    string   `json:"sessionOther"`
 	Logs            []string `json:"logs"`
 	AutoStart       bool     `json:"autoStart"`
 	FirstRun        bool     `json:"firstRun"`
@@ -252,6 +263,7 @@ func (s *AppState) snapshot(cfg Config) uiState {
 		UptimeSec:       up,
 		Reconnects:      s.reconnects,
 		LastError:       s.lastError,
+		SessionOther:    s.sessionOther,
 		Logs:            logs,
 		AutoStart:       auto,
 		FirstRun:        !cfg.FirstRunDone,

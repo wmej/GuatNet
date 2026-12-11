@@ -20,6 +20,10 @@ const (
 	// 认证成功后等门户生效：实测需要十几秒，期间探测不到不代表失败
 	verifyTries = 4
 	verifyGap   = 4 * time.Second
+
+	// 刚提交过认证时，给门户留出刷新会话的时间。
+	// 这段窗口内即使探测到旧账号，也不判定为"账号不一致"，免得刚登录就误弹窗。
+	mismatchGrace = 30 * time.Second
 )
 
 // App 把配置、状态、守护循环串在一起。
@@ -107,6 +111,7 @@ func main() {
 func (a *App) daemon() {
 	fails := 0
 	wasOnline := false
+	wasMismatch := false
 
 	for {
 		cfg := a.Config()
@@ -127,6 +132,19 @@ func (a *App) daemon() {
 		pr := probe.check()
 		switch pr.state {
 		case campusLoggedIn:
+			// 门户说在线，但会话不一定是本机配置的账号认证的：
+			// 别人登录过、或旧会话还没过期，都会走到这里。
+			// 只提示不自动顶号，由用户在确认弹窗里决定。
+			other := ""
+			if time.Since(a.lastLogin) > mismatchGrace {
+				other = sessionMismatch(pr.uid, cfg.Account)
+			}
+			a.st.setSessionOther(other)
+			if other != "" && !wasMismatch {
+				a.log.Warn("当前在线账号 %s 与本机保存的账号不一致，未自动重新认证", other)
+			}
+			wasMismatch = other != ""
+
 			if !wasOnline {
 				a.log.Info("已恢复联网")
 			}
@@ -141,7 +159,9 @@ func (a *App) daemon() {
 				a.log.Warn("检测到校园网未认证")
 			}
 			wasOnline = false
+			wasMismatch = false
 			fails = 0
+			a.st.setSessionOther("")
 			a.st.setStatus(StatusOffline)
 			a.st.setError(pr.detail)
 			a.tryLogin(client, probe, cfg)
@@ -160,6 +180,8 @@ func (a *App) daemon() {
 				a.log.Info("%s", pr.detail)
 			}
 			wasOnline = false
+			wasMismatch = false
+			a.st.setSessionOther("")
 			a.st.setStatus(StatusOffline)
 			a.st.setError(pr.detail)
 		}
@@ -190,7 +212,13 @@ func (a *App) daemon() {
 					// 用户主动点了重连，就真的重来一次（会替换掉现有会话）
 					a.log.Info("按要求重新认证（当前已在线，旧会话会被替换）")
 				}
-				a.tryLogin(client, probe, cfg)
+				attempted := a.tryLogin(client, probe, cfg)
+				if attempted {
+					// 已经用本机账号重新提交，先把"账号不一致"提示撤掉；
+					// 门户若仍未切换，下一轮探测会重新发现（宽限期内不会重复弹窗）
+					a.st.setSessionOther("")
+					wasMismatch = false
+				}
 				wasOnline = probe.online()
 				if wasOnline {
 					a.st.setStatus(StatusOnline)
@@ -222,17 +250,19 @@ func (a *App) cooldownRemaining() time.Duration {
 }
 
 // tryLogin 在冷却期外才真正提交认证，避免把门户惹毛。
-func (a *App) tryLogin(client *DrcomClient, probe *prober, cfg Config) {
+// 返回是否真的提交了认证；冷却中返回 false。
+func (a *App) tryLogin(client *DrcomClient, probe *prober, cfg Config) bool {
 	if wait := a.cooldownRemaining(); wait > 0 {
 		// 只在冷却刚开始时记一条，避免每 20 秒刷一遍
 		if wait > minLoginGap-5*time.Second {
 			a.log.Warn("刚提交过认证，%s 内不重复提交（门户会强制注销并冷却）", minLoginGap)
 		}
 		a.st.setError("认证冷却中，请稍候")
-		return
+		return false
 	}
 	a.lastLogin = time.Now()
 	a.login(client, probe, cfg)
+	return true
 }
 
 // login 带退避地认证，成功后复探确认。
