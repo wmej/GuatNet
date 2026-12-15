@@ -255,6 +255,8 @@
   .modal h3{font-size:13.5px;font-weight:600;margin-bottom:8px;letter-spacing:.02em}
   .modal p{font-size:11.5px;line-height:1.75;color:#5A6470;margin-bottom:16px}
   .modal .btns{display:flex;gap:8px}
+  #frMsg{margin:6px 0 10px}
+  button:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 
 </style>
 </head>
@@ -284,7 +286,7 @@
   <section class="rows">
     <b>账号</b><span id="account">—</span>
     <b>网关</b><span id="gateway">—</span>
-    <b>今日重连</b><span id="reconnects">0 次</span>
+    <b>本次运行重连</b><span id="reconnects">0 次</span>
   </section>
 
   <div class="logtitle">最近事件</div>
@@ -381,8 +383,8 @@
 
       <div class="about-sec">
         <b>隐私说明</b>
-        <p>账号和密码只保存在本机 <code>%APPDATA%\guatnet\config.json</code>，不会上传到任何服务器，程序也没有统计、埋点或远程上报。<br>
-        运行时的网络请求只有两类：向你在「通用设置」里填写的校内认证网关（通常是 10.x 内网地址）提交登录参数；以及启动约 3 秒后或手动点击「检查更新」时，读取 GitHub 公开 Release 的版本信息；确认更新时从 GitHub 下载安装包。不上传账号、密码或使用数据。<br>
+        <p>账号和密码只保存在本机配置 <code>config.json</code>（默认在 <code>%APPDATA%\guatnet\</code>，便携模式在 exe 同目录），密码用 Windows DPAPI 加密后保存，不会上传到任何服务器，程序也没有统计、埋点或远程上报。<br>
+        运行时的网络请求只有两类：向你在「通用设置」里填写的校内认证网关（通常是 10.x 内网地址）提交登录参数；以及启动约 3 秒后或手动点击「检查更新」时，读取 GitHub 公开 Release 的版本信息；确认更新时从 GitHub 下载安装包（先校验 SHA-256）。不上传账号、密码或使用数据。<br>
         日志文件同样只存在本机，且其中密码一律显示为 <code>***</code>。</p>
       </div>
 
@@ -414,15 +416,16 @@
 </main>
 
 <!-- 首次启动：使用须知 -->
-<div class="modal" id="firstRunModal">
+<div class="modal" id="firstRunModal" role="dialog" aria-modal="true" aria-labelledby="firstRunTitle" aria-hidden="true">
   <div class="box">
-    <h3>使用前请知悉</h3>
+    <h3 id="firstRunTitle">使用前请知悉</h3>
     <div class="notice" style="margin-bottom:12px">
       <b>本程序不是学校官方软件。</b>
       GuatNet 由在校学生个人开发，与学校、网络信息中心及运营商均无隶属或授权关系。使用前请自行判断是否符合学校的网络使用规定。
     </div>
-    <p>账号和密码只保存在本机 <code>%APPDATA%\guatnet\config.json</code>，不会上传到任何服务器，程序也没有统计或远程上报。<br>
+    <p>账号和密码只保存在本机配置 <code>config.json</code>（默认在 <code>%APPDATA%\guatnet\</code>，便携模式在 exe 同目录），密码用 Windows DPAPI 加密后保存，不会上传到任何服务器，程序也没有统计或远程上报。<br>
     对外请求只有两类：向你在「通用设置」里填写的校内认证网关提交登录参数；以及检查更新、下载更新时访问 GitHub 公开 Release。日志只存在本机，其中密码一律显示为 <code>***</code>。</p>
+    <div class="msg" id="frMsg" role="alert"></div>
     <div class="btns">
       <button class="act primary" id="frOk">我知道了</button>
     </div>
@@ -430,9 +433,9 @@
 </div>
 
 <!-- 发现新版本：启动自动检查时才弹，每次启动最多一次 -->
-<div class="modal" id="updateModal">
+<div class="modal" id="updateModal" role="dialog" aria-modal="true" aria-labelledby="updateTitle" aria-hidden="true">
   <div class="box">
-    <h3>发现新版本</h3>
+    <h3 id="updateTitle">发现新版本</h3>
     <p id="updMsg">当前版本 <code>v{{VERSION}}</code>，最新版本 <code id="updNewVer">v—</code>。<br>
     更新只替换程序本身，不会改动你的账号和配置。</p>
     <div class="btns">
@@ -443,9 +446,9 @@
 </div>
 
 <!-- 在线账号与设置不一致：每次启动问一次，默认不顶号 -->
-<div class="modal" id="mismatchModal">
+<div class="modal" id="mismatchModal" role="dialog" aria-modal="true" aria-labelledby="mismatchTitle" aria-hidden="true">
   <div class="box">
-    <h3>在线账号与设置不一致</h3>
+    <h3 id="mismatchTitle">在线账号与设置不一致</h3>
     <p>门户当前在线的账号是 <code id="mmOther">—</code>，本机保存的是 <code id="mmMine">—</code>。<br>
     可能是别人在这台机器上登录过，或旧会话还没过期。重新认证会顶掉现有会话，其他设备可能被下线。</p>
     <div class="btns">
@@ -548,11 +551,50 @@ function closeIsp(){ $('selIsp').classList.remove('open'); $('selIspMenu').hidde
 
 $('selIspBtn').onclick = e => { e.stopPropagation(); $('selIspMenu').hidden ? openIsp() : closeIsp(); };
 document.addEventListener('click', e => { if (!e.target.closest('#selIsp')) closeIsp(); });
+
+/* ---------- 弹窗：焦点记录、Tab 循环、Esc 关闭 ---------- */
+const modalPrevFocus = new WeakMap();
+function topModal(){
+  const shown = document.querySelectorAll('.modal.show');
+  return shown.length ? shown[shown.length - 1] : null;
+}
+function showModal(id){
+  const m = $(id);
+  if (m.classList.contains('show')) return;
+  modalPrevFocus.set(m, document.activeElement);
+  m.classList.add('show');
+  m.setAttribute('aria-hidden', 'false');
+  const first = m.querySelector('button:not([disabled])');
+  if (first) setTimeout(() => first.focus(), 0);
+}
+function hideModal(id, restoreFocus = true){
+  const m = $(id);
+  if (!m.classList.contains('show')) return;
+  m.classList.remove('show');
+  m.setAttribute('aria-hidden', 'true');
+  const prev = modalPrevFocus.get(m);
+  modalPrevFocus.delete(m);
+  if (restoreFocus && prev && prev.isConnected && typeof prev.focus === 'function') prev.focus();
+}
 document.addEventListener('keydown', e => {
+  if (e.key === 'Tab') {
+    const m = topModal();
+    if (!m) return;
+    const list = [...m.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])')]
+      .filter(el => el.offsetParent !== null);
+    if (!list.length) { e.preventDefault(); return; }
+    const first = list[0], last = list[list.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !m.contains(document.activeElement))) {
+      e.preventDefault(); last.focus();
+    } else if (!e.shiftKey && (document.activeElement === last || !m.contains(document.activeElement))) {
+      e.preventDefault(); first.focus();
+    }
+    return;
+  }
   if (e.key !== 'Escape') return;
   closeIsp();
-  $('updateModal').classList.remove('show');
-  $('mismatchModal').classList.remove('show');
+  hideModal('updateModal');
+  hideModal('mismatchModal');
 });
 
 /* ---------- 设置分类 ---------- */
@@ -581,8 +623,18 @@ $('swAuto').onclick = () => {
 /* ---------- 首次启动询问 ---------- */
 let firstRunShown = false;
 async function answerFirstRun(){
-  $('firstRunModal').classList.remove('show');
-  try { await app.firstRun(); } catch (e) {}
+  const btn = $('frOk');
+  btn.disabled = true;
+  $('frMsg').textContent = '';
+  let err = '';
+  try { err = await app.firstRun(); } catch (e) { err = String(e); }
+  btn.disabled = false;
+  if (err) {
+    // 保存失败（磁盘只读、配置写入失败等）时保持弹窗，允许重试
+    $('frMsg').textContent = '保存失败：' + err;
+    return;
+  }
+  hideModal('firstRunModal');
   setTimeout(tick, 500);
 }
 $('btnRepo').onclick = () => app.openURL('https://github.com/wmej/GuatNet');
@@ -679,7 +731,7 @@ function render(s){
   let sub = '';
   if (s.status === 'online') {
     sub = other ? '在线账号与设置不一致（' + other + '）'
-                : '已在线 ' + fmtUptime(s.uptimeSec);
+                : (s.lastError || '已在线 ' + fmtUptime(s.uptimeSec));
   }
   else if (s.status === 'authing') sub = '正在向网关提交账号信息';
   else if (s.lastError) sub = s.lastError;
@@ -692,7 +744,8 @@ function render(s){
 
   if (s.firstRun && !firstRunShown) {
     firstRunShown = true;
-    $('firstRunModal').classList.add('show');
+    $('frMsg').textContent = '';
+    showModal('firstRunModal');
   }
 
   const box = $('logs');
@@ -714,17 +767,17 @@ let mismatchPrompted = false;
 
 function renderMismatch(s){
   const other = s.status === 'online' ? (s.sessionOther || '') : '';
-  const modal = $('mismatchModal');
   if (!other) {
     // 会话已经切回本机账号（或掉线），提示自动撤掉
-    modal.classList.remove('show');
+    hideModal('mismatchModal');
     return;
   }
   if (mismatchPrompted) return;
+  if (document.querySelector('.modal.show')) return; // 等其他弹窗（如首次须知）处理完再提示
   mismatchPrompted = true;
   $('mmOther').textContent = other;
   $('mmMine').textContent = s.account || '—';
-  modal.classList.add('show');
+  showModal('mismatchModal');
 }
 
 /* 关于页的检查更新状态 */
@@ -753,6 +806,7 @@ function renderUpdate(s){
       if (s.updateFailStage === 'download') {
         text = s.updateError || '下载失败';
         label = '重试下载';
+        mode = 'download';
       } else {
         text = '检查失败：' + (s.updateError || '未知错误');
         label = '重试';
@@ -769,10 +823,10 @@ function renderUpdate(s){
   $('btnSet').classList.toggle('has-update', status === 'available');
 
   // 只有启动自动检查发现新版才弹窗；手动检查时用户已经在关于页看到了
-  if (status === 'available' && s.updateAuto && !updatePopupShown) {
+  if (status === 'available' && s.updateAuto && !updatePopupShown && !document.querySelector('.modal.show')) {
     updatePopupShown = true;
     $('updNewVer').textContent = 'v' + (s.updateVersion || '');
-    $('updateModal').classList.add('show');
+    showModal('updateModal');
   }
 
   // 弹窗开着时，跟随下载进度/失败更新内容
@@ -795,12 +849,12 @@ function renderUpdate(s){
   }
 }
 
-$('updLater').onclick = () => $('updateModal').classList.remove('show');
+$('updLater').onclick = () => hideModal('updateModal');
 $('updGo').onclick = () => { app.downloadUpdate().catch(() => {}); };
 
-$('mmKeep').onclick = () => $('mismatchModal').classList.remove('show');
+$('mmKeep').onclick = () => hideModal('mismatchModal');
 $('mmSwitch').onclick = () => {
-  $('mismatchModal').classList.remove('show');
+  hideModal('mismatchModal');
   // 和「立即重连」同一条通道：会走冷却检查并替换现有会话
   app.reconnect().catch(() => {});
 };

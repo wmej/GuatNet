@@ -1,9 +1,12 @@
 package main
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -41,7 +44,7 @@ func TestFetchLatestReleaseMock(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{"tag_name":"v9.9.9","assets":[
 			{"name":"GuatNet-v9.9.9-win-x64-portable.exe","browser_download_url":"https://github.com/wmej/GuatNet/releases/download/v9.9.9/GuatNet-v9.9.9-win-x64-portable.exe"},
-			{"name":"GuatNet-v9.9.9-win-x64-setup.exe","browser_download_url":"https://github.com/wmej/GuatNet/releases/download/v9.9.9/GuatNet-v9.9.9-win-x64-setup.exe"}
+			{"name":"GuatNet-v9.9.9-win-x64-setup.exe","browser_download_url":"https://github.com/wmej/GuatNet/releases/download/v9.9.9/GuatNet-v9.9.9-win-x64-setup.exe","digest":"sha256:` + strings.Repeat("a", 64) + `"}
 		]}`))
 	}))
 	defer srv.Close()
@@ -57,9 +60,12 @@ func TestFetchLatestReleaseMock(t *testing.T) {
 	if rel.TagName != "v9.9.9" {
 		t.Fatalf("解析结果异常：%+v", rel)
 	}
-	name, downloadURL := pickSetupAsset(rel)
+	name, downloadURL, digest := pickSetupAsset(rel)
 	if name != "GuatNet-v9.9.9-win-x64-setup.exe" || !strings.HasPrefix(downloadURL, "https://github.com/") {
 		t.Fatalf("未选中安装包：name=%q url=%q", name, downloadURL)
+	}
+	if digest != "sha256:"+strings.Repeat("a", 64) {
+		t.Fatalf("未解析到资产摘要：%q", digest)
 	}
 	if !isNewerVersion("1.0.6", rel.TagName) {
 		t.Fatal("v9.9.9 应判定为新版本")
@@ -98,7 +104,7 @@ func TestPickSetupAsset(t *testing.T) {
 	}
 
 	for _, c := range cases {
-		got, _ := pickSetupAsset(c.rel)
+		got, _, _ := pickSetupAsset(c.rel)
 		if got != c.want {
 			t.Errorf("%s: pickSetupAsset = %q, want %q", c.name, got, c.want)
 		}
@@ -122,13 +128,17 @@ func TestFetchLatestRelease403(t *testing.T) {
 
 func TestDownloadToTemp(t *testing.T) {
 	payload := make([]byte, 1<<20+1)
+	for i := range payload {
+		payload[i] = byte(i * 7)
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(payload)
 	}))
 	defer srv.Close()
 
 	st := newAppState()
-	path, err := downloadToTemp(srv.URL+"/GuatNet-v1-win-x64-setup.exe", st)
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(payload))
+	path, err := downloadToTemp(srv.URL+"/GuatNet-v1-win-x64-setup.exe", digest, st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,8 +159,80 @@ func TestDownloadToTempRejectsTinyFile(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if _, err := downloadToTemp(srv.URL+"/tiny-setup.exe", newAppState()); err == nil {
+	dummyDigest := "sha256:" + strings.Repeat("0", 64)
+	if _, err := downloadToTemp(srv.URL+"/tiny-setup.exe", dummyDigest, newAppState()); err == nil {
 		t.Fatal("过小的文件应被拒绝")
+	}
+}
+
+func TestDownloadToTempRejectsDigestMismatch(t *testing.T) {
+	payload := make([]byte, 1<<20+1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	name := "GuatNet-test-badhash-setup.exe"
+	badDigest := "sha256:" + strings.Repeat("0", 64)
+	if _, err := downloadToTemp(srv.URL+"/"+name, badDigest, newAppState()); err == nil ||
+		!strings.Contains(err.Error(), "SHA-256 校验失败") {
+		t.Fatalf("应拒绝摘要不匹配的文件，实际：%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(os.TempDir(), name)); !os.IsNotExist(err) {
+		t.Fatalf("校验失败的文件应被删除：%v", err)
+	}
+}
+
+func TestParseSHA256Digest(t *testing.T) {
+	hexDigest := strings.Repeat("ab", 32)
+	got, err := parseSHA256Digest("sha256:" + hexDigest)
+	if err != nil || got != hexDigest {
+		t.Fatalf("parseSHA256Digest 正常摘要失败：%q %v", got, err)
+	}
+	if got, err := parseSHA256Digest("SHA256:" + strings.ToUpper(hexDigest)); err != nil || got != hexDigest {
+		t.Fatalf("摘要应忽略大小写：%q %v", got, err)
+	}
+	for _, bad := range []string{"", "md5:" + hexDigest, "sha256:1234", "sha256:" + strings.Repeat("zz", 32)} {
+		if _, err := parseSHA256Digest(bad); err == nil {
+			t.Errorf("parseSHA256Digest(%q) 应失败", bad)
+		}
+	}
+}
+
+func TestIsAllowedDownloadURL(t *testing.T) {
+	for _, ok := range []string{
+		"https://github.com/wmej/GuatNet/releases/download/v1/x-setup.exe",
+		"https://objects.githubusercontent.com/github-production-release-asset/x",
+		"https://release-assets.githubusercontent.com/x",
+	} {
+		if !isAllowedDownloadURL(ok) {
+			t.Errorf("应允许 %q", ok)
+		}
+	}
+	for _, bad := range []string{
+		"http://github.com/wmej/GuatNet/releases/download/v1/x-setup.exe",
+		"https://github.com.evil.example/x-setup.exe",
+		"https://evil.example/https://github.com/x-setup.exe",
+		"https://github.com@evil.example/x-setup.exe",
+		"https://github.com:444/x-setup.exe",
+		"https://objects.githubusercontent.com.evil.example/x",
+		"not a url",
+	} {
+		if isAllowedDownloadURL(bad) {
+			t.Errorf("应拒绝 %q", bad)
+		}
+	}
+}
+
+func TestDownloadRedirectAllowlist(t *testing.T) {
+	via := []*http.Request{{}}
+	bad, _ := http.NewRequest(http.MethodGet, "https://evil.example/setup.exe", nil)
+	if err := downloadHTTP.CheckRedirect(bad, via); err == nil {
+		t.Fatal("应拒绝重定向到非白名单地址")
+	}
+	good, _ := http.NewRequest(http.MethodGet, "https://objects.githubusercontent.com/x", nil)
+	if err := downloadHTTP.CheckRedirect(good, via); err != nil {
+		t.Fatalf("应允许 GitHub 资产域名重定向：%v", err)
 	}
 }
 

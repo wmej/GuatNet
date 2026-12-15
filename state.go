@@ -40,6 +40,7 @@ type AppState struct {
 	updStatus    updateStatus
 	updLatest    string
 	updURL       string // 安装包下载地址
+	updDigest    string // GitHub Release 资产的摘要，形如 sha256:<hex>
 	updErr       string
 	updAuto      bool   // 本次结果是否来自启动自动检查（决定要不要弹窗）
 	updProgress  int    // 下载进度 0–100，0 表示未知
@@ -68,7 +69,6 @@ func (s *AppState) setStatus(st Status) {
 
 	if st == StatusOnline && s.status != StatusOnline {
 		s.onlineSince = time.Now()
-		s.lastError = ""
 	}
 	if st != StatusOnline {
 		s.onlineSince = time.Time{}
@@ -137,7 +137,7 @@ func (s *AppState) beginUpdateCheck() bool {
 
 // finishUpdateCheck 写入检查结果。
 // 注意：调用方不要在持锁时写日志（logger 会再拿这把锁）。
-func (s *AppState) finishUpdateCheck(latest, url string, hasNewer bool, failMsg string, manual bool) {
+func (s *AppState) finishUpdateCheck(latest, url, digest string, hasNewer bool, failMsg string, manual bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.updating = false
@@ -145,6 +145,8 @@ func (s *AppState) finishUpdateCheck(latest, url string, hasNewer bool, failMsg 
 
 	switch {
 	case failMsg != "":
+		s.updURL = ""
+		s.updDigest = ""
 		// 启动检查失败保持静默，手动检查才把原因展示出来
 		if manual {
 			s.updStatus = updFailed
@@ -158,12 +160,14 @@ func (s *AppState) finishUpdateCheck(latest, url string, hasNewer bool, failMsg 
 		s.updStatus = updAvailable
 		s.updLatest = latest
 		s.updURL = url
+		s.updDigest = digest
 		s.updErr = ""
 		s.updProgress = 0
 	default:
 		s.updStatus = updLatest
 		s.updLatest = latest
 		s.updURL = ""
+		s.updDigest = ""
 		s.updErr = ""
 		s.updProgress = 0
 	}
@@ -202,11 +206,11 @@ func (s *AppState) finishUpdateDownload(failMsg string) {
 	s.updProgress = 0
 }
 
-// updateDownloadURL 返回检查结果里的安装包地址。
-func (s *AppState) updateDownloadURL() string {
+// updateDownloadTarget 返回检查结果里的安装包地址和期望的 SHA-256 摘要。
+func (s *AppState) updateDownloadTarget() (string, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.updURL
+	return s.updURL, s.updDigest
 }
 
 func (s *AppState) addLog(line string) {

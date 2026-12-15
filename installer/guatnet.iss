@@ -2,7 +2,7 @@
 ; 编译：ISCC.exe installer\guatnet.iss
 
 #define MyAppName "GuatNet"
-#define MyAppVersion "1.0.10"
+#define MyAppVersion "1.0.11"
 #define MyAppExeName "guatnet.exe"
 
 [Setup]
@@ -72,4 +72,13 @@ begin
            '如果启动时提示缺少运行时，请到微软官网下载安装：' + #13#10 +
            'https://developer.microsoft.com/microsoft-edge/webview2/',
            mbInformation, MB_OK);
+end;
+
+{ 卸载时清理开机自启项。
+  如果安装时没勾选 autostart 任务、之后在程序的「通用设置」里才打开自启，
+  上面 [Registry] 那条记录不会被写进卸载日志，所以这里无条件删一次。 }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'guatnet');
 end;

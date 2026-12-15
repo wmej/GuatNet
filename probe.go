@@ -107,3 +107,13 @@ func isLogoutPage(page string) bool {
 func (p *prober) online() bool {
 	return p.check().state == campusLoggedIn
 }
+
+// belongsToAccount 判断这次探测到的会话是否能确认属于 account。
+// 门户返回了 uid 就必须一致；页面没有 uid、只能靠注销页标题判定在线时
+// 无法核对账号，沿用旧逻辑视为在线。
+func (pr probeResult) belongsToAccount(account string) bool {
+	if pr.state != campusLoggedIn {
+		return false
+	}
+	return pr.uid == "" || sameAccount(pr.uid, account)
+}

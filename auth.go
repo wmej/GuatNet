@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -87,11 +88,25 @@ func (c *DrcomClient) redact(s string) string {
 }
 
 func urlQueryEscape(s string) string {
-	r := strings.NewReplacer(
-		" ", "%20", "+", "%2B", "&", "%26", "=", "%3D", "#", "%23", "?", "%3F",
-		"%", "%25", "/", "%2F", ":", "%3A", "@", "%40", "\"", "%22", "'", "%27",
-	)
-	return r.Replace(s)
+	// 按 application/x-www-form-urlencoded 的规则做百分号编码：
+	// 空格用 %20（不用 +，尽量贴近学校登录页的原始请求），非 ASCII 按 UTF-8 字节编码，
+	// 控制字符也一并转义。不能用 url.Values.Encode()：它会按参数名排序，
+	// 而 DDDDD/upass 必须排在 0MKKey 前面。
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') ||
+			c == '-' || c == '.' || c == '_' || c == '~' {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(hex[c>>4])
+		b.WriteByte(hex[c&0x0F])
+	}
+	return b.String()
 }
 
 type loginResult struct {
@@ -102,7 +117,7 @@ type loginResult struct {
 
 var (
 	reResult = regexp.MustCompile(`"result"\s*:\s*"?(-?\d+)"?`)
-	reMSG    = regexp.MustCompile(`"msg"\s*:\s*"([^"]*)"`)
+	reMSG    = regexp.MustCompile(`"msg"\s*:\s*"((?:\\.|[^"\\])*)"`)
 )
 
 // Login 发一次认证请求。
@@ -112,6 +127,9 @@ func (c *DrcomClient) Login() (loginResult, error) {
 		return loginResult{}, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return loginResult{}, fmt.Errorf("认证接口返回 HTTP %d", resp.StatusCode)
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
@@ -124,7 +142,13 @@ func (c *DrcomClient) Login() (loginResult, error) {
 		r.Code = m[1]
 	}
 	if m := reMSG.FindStringSubmatch(raw); len(m) == 2 {
-		r.Msg = m[1]
+		// 按 JSON 字符串规则反转义（如 \"、\uXXXX）；解析失败时退回原样。
+		var s string
+		if err := json.Unmarshal([]byte(`"`+m[1]+`"`), &s); err == nil {
+			r.Msg = s
+		} else {
+			r.Msg = m[1]
+		}
 	}
 
 	// 这套接口 result=1 才是成功；另外兼容"已在线"这类结果

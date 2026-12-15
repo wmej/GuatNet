@@ -12,10 +12,14 @@ import (
 // Config 是全部可调参数，来自程序同目录的 config.json。
 // 账号密码放配置文件而不是命令行参数：命令行会出现在任务管理器的进程列表里。
 type Config struct {
-	Account  string `json:"account"`
-	Password string `json:"password"`
-	ISP      int    `json:"isp"`     // 0 校园网 1 电信 2 联通 3 移动 4 广电
-	Gateway  string `json:"gateway"` // 认证网关，如 10.1.2.3
+	Account string `json:"account"`
+	// Password 是内存里的明文密码。磁盘上不再保存明文：
+	// 新版保存时写 PasswordEnc，Password 字段恒为空串。
+	// 旧版配置的明文 password 仍能读入，启动时会自动迁移为密文。
+	Password    string `json:"password"`
+	PasswordEnc string `json:"passwordEnc,omitempty"`
+	ISP         int    `json:"isp"`     // 0 校园网 1 电信 2 联通 3 移动 4 广电
+	Gateway     string `json:"gateway"` // 认证网关，如 10.1.2.3
 
 	JSVersion string `json:"jsVersion"` // 部分校区会校验这个版本号
 
@@ -36,6 +40,9 @@ type Config struct {
 
 	// 首次启动的开机自启询问是否已完成，避免每次都问
 	FirstRunDone bool `json:"firstRunDone"`
+
+	// 仅内存：本次密码来自旧版明文 password，启动后应尽快重新保存以迁移为密文。
+	legacyPassword bool
 }
 
 func defaultConfig() Config {
@@ -104,6 +111,16 @@ func loadConfig(path string) (Config, error) {
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return cfg, fmt.Errorf("配置文件格式错误: %w", err)
 	}
+	if cfg.PasswordEnc != "" {
+		plain, err := unprotectPassword(cfg.PasswordEnc)
+		if err != nil {
+			return cfg, fmt.Errorf("无法解密已保存的密码: %w", err)
+		}
+		cfg.Password = plain
+		cfg.PasswordEnc = ""
+	} else if cfg.Password != "" {
+		cfg.legacyPassword = true
+	}
 	return normalize(cfg), nil
 }
 
@@ -158,7 +175,21 @@ func backupConfigFile(path string) (string, error) {
 }
 
 // saveConfig 原子写入，避免写到一半断电把配置写坏。
+// 密码在这里用 Windows DPAPI（当前用户作用域）加密后写进 passwordEnc，
+// 明文字段 password 始终写空。加密失败就直接返回错误，绝不退化成写明文。
 func saveConfig(path string, c Config) error {
+	plain := c.Password
+	c.Password = ""
+	c.PasswordEnc = ""
+	c.legacyPassword = false
+	if plain != "" {
+		enc, err := protectPassword(plain)
+		if err != nil {
+			return fmt.Errorf("加密密码失败：%w", err)
+		}
+		c.PasswordEnc = enc
+	}
+
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err

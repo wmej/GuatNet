@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,13 +20,29 @@ import (
 var latestReleaseAPI = "https://api.github.com/repos/wmej/GuatNet/releases/latest"
 
 var (
-	updateHTTP   = &http.Client{Timeout: 8 * time.Second}
-	downloadHTTP = &http.Client{Timeout: 5 * time.Minute}
+	updateHTTP = &http.Client{Timeout: 8 * time.Second}
+
+	// downloadHTTP 只允许重定向到白名单里的 GitHub 域名，避免"校验了初始地址，
+	// 却被 302 带到别处"。
+	downloadHTTP = &http.Client{
+		Timeout: 5 * time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("重定向次数过多")
+			}
+			if !isAllowedDownloadURL(req.URL.String()) {
+				return fmt.Errorf("拒绝重定向到不允许的地址：%s", req.URL.Hostname())
+			}
+			return nil
+		},
+	}
 )
 
 type releaseAsset struct {
 	Name               string `json:"name"`
 	BrowserDownloadURL string `json:"browser_download_url"`
+	// GitHub Release API 为每个上传的资产计算的摘要，形如 "sha256:<hex>"。
+	Digest string `json:"digest"`
 }
 
 type releaseInfo struct {
@@ -59,7 +77,7 @@ func fetchLatestRelease() (releaseInfo, error) {
 
 	var rel releaseInfo
 	if err := json.Unmarshal(body, &rel); err != nil {
-		return releaseInfo{}, err
+		return releaseInfo{}, fmt.Errorf("解析 GitHub 返回失败: %w", err)
 	}
 	return rel, nil
 }
@@ -120,6 +138,8 @@ func isNewerVersion(current, latest string) bool {
 func describeUpdateError(err error) string {
 	msg := strings.ToLower(err.Error())
 	switch {
+	case strings.Contains(msg, "解析 github"):
+		return "GitHub 返回内容无法解析，请稍后再试"
 	case strings.Contains(msg, "403") || strings.Contains(msg, "429"):
 		return "GitHub 接口限流或拒绝访问，请稍后再试"
 	case strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded"):
@@ -139,23 +159,26 @@ func (a *App) CheckForUpdate(manual bool) {
 	go func() {
 		rel, err := fetchLatestRelease()
 		if err != nil {
-			a.st.finishUpdateCheck("", "", false, describeUpdateError(err), manual)
+			a.st.finishUpdateCheck("", "", "", false, describeUpdateError(err), manual)
 			a.log.Info("检查更新失败：%s", maskSecrets(err.Error()))
 			return
 		}
 		if rel.TagName == "" {
-			a.st.finishUpdateCheck("", "", false, "GitHub 返回内容异常", manual)
+			a.st.finishUpdateCheck("", "", "", false, "GitHub 返回内容异常", manual)
 			a.log.Warn("检查更新失败：返回内容缺少 tag_name")
 			return
 		}
 
 		latest := strings.TrimPrefix(strings.TrimPrefix(rel.TagName, "v"), "V")
 		newer := isNewerVersion(appVersion, rel.TagName)
-		_, downloadURL := pickSetupAsset(rel)
+		_, downloadURL, digest := pickSetupAsset(rel)
 		if newer && downloadURL == "" {
 			a.log.Warn("新版本 %s 没有找到安装包资产，无法应用内更新", latest)
 		}
-		a.st.finishUpdateCheck(latest, downloadURL, newer, "", manual)
+		if newer && downloadURL != "" && digest == "" {
+			a.log.Warn("新版本 %s 的安装包没有 SHA-256 摘要，应用内更新无法校验，需要手动下载", latest)
+		}
+		a.st.finishUpdateCheck(latest, downloadURL, digest, newer, "", manual)
 		if newer {
 			a.log.Info("发现新版本 %s（当前 %s）", latest, appVersion)
 		} else {
@@ -174,8 +197,8 @@ func (a *App) scheduleStartupUpdateCheck() {
 	a.CheckForUpdate(false)
 }
 
-// pickSetupAsset 从 Release 资产里挑出安装包。
-func pickSetupAsset(rel releaseInfo) (name, downloadURL string) {
+// pickSetupAsset 从 Release 资产里挑出安装包，连同 GitHub 给的 SHA-256 摘要。
+func pickSetupAsset(rel releaseInfo) (name, downloadURL, digest string) {
 	for _, a := range rel.Assets {
 		if !strings.HasSuffix(strings.ToLower(a.Name), "setup.exe") {
 			continue
@@ -183,15 +206,51 @@ func pickSetupAsset(rel releaseInfo) (name, downloadURL string) {
 		if !isAllowedDownloadURL(a.BrowserDownloadURL) {
 			continue
 		}
-		return a.Name, a.BrowserDownloadURL
+		return a.Name, a.BrowserDownloadURL, strings.TrimSpace(a.Digest)
 	}
-	return "", ""
+	return "", "", ""
 }
 
 func isAllowedDownloadURL(u string) bool {
-	return strings.HasPrefix(u, "https://github.com/") ||
-		strings.HasPrefix(u, "https://objects.githubusercontent.com/") ||
-		strings.HasPrefix(u, "https://release-assets.githubusercontent.com/")
+	p, err := url.Parse(u)
+	if err != nil || p.Scheme != "https" || p.User != nil || p.Port() != "" {
+		return false
+	}
+	switch strings.ToLower(p.Hostname()) {
+	case "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com":
+		return true
+	}
+	return false
+}
+
+// parseSHA256Digest 解析 GitHub 资产的 digest 字段（"sha256:<64 位 hex>"）。
+func parseSHA256Digest(digest string) (string, error) {
+	alg, val, ok := strings.Cut(strings.TrimSpace(digest), ":")
+	if !ok || !strings.EqualFold(alg, "sha256") {
+		return "", fmt.Errorf("不支持的摘要格式")
+	}
+	val = strings.ToLower(strings.TrimSpace(val))
+	if len(val) != sha256.Size*2 {
+		return "", fmt.Errorf("摘要长度不正确")
+	}
+	if _, err := hex.DecodeString(val); err != nil {
+		return "", fmt.Errorf("摘要不是合法的十六进制")
+	}
+	return val, nil
+}
+
+// fileSHA256 计算文件摘要（小写 hex）。安装包只有几 MB，直接读完即可。
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 type progressReader struct {
@@ -217,8 +276,14 @@ func (p *progressReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// downloadToTemp 把安装包下到临时目录，返回本地路径。
-func downloadToTemp(rawURL string, st *AppState) (string, error) {
+// downloadToTemp 把安装包下到临时目录并校验 SHA-256，返回本地路径。
+// digest 是 Release 资产自带的 "sha256:<hex>" 摘要；没有或不对就不接受这个文件。
+func downloadToTemp(rawURL, digest string, st *AppState) (string, error) {
+	expected, err := parseSHA256Digest(digest)
+	if err != nil {
+		return "", fmt.Errorf("安装包摘要无效：%w", err)
+	}
+
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err
@@ -261,12 +326,25 @@ func downloadToTemp(rawURL string, st *AppState) (string, error) {
 		_ = os.Remove(path)
 		return "", fmt.Errorf("下载文件过小（%d 字节）", written)
 	}
+	sum, err := fileSHA256(path)
+	if err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	if !strings.EqualFold(sum, expected) {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("安装包 SHA-256 校验失败")
+	}
 	return path, nil
 }
 
 func describeDownloadError(err error) string {
 	msg := strings.ToLower(err.Error())
 	switch {
+	case strings.Contains(msg, "sha-256") || strings.Contains(msg, "摘要"):
+		return "安装包校验失败，已取消更新"
+	case strings.Contains(msg, "重定向"):
+		return "下载地址异常，已取消更新"
 	case strings.Contains(msg, "403") || strings.Contains(msg, "404"):
 		return "下载安装包失败：GitHub 拒绝访问"
 	case strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded"):
@@ -283,7 +361,7 @@ func (a *App) StartUpdateDownload() {
 	}
 
 	go func() {
-		rawURL := a.st.updateDownloadURL()
+		rawURL, digest := a.st.updateDownloadTarget()
 		if rawURL == "" {
 			a.st.finishUpdateDownload("没有可用的安装包，请前往 Releases 手动下载")
 			return
@@ -292,8 +370,13 @@ func (a *App) StartUpdateDownload() {
 			a.st.finishUpdateDownload("安装包地址异常")
 			return
 		}
+		if digest == "" {
+			a.st.finishUpdateDownload("该版本没有提供 SHA-256 摘要，无法校验安装包，请前往 Releases 手动下载")
+			a.log.Warn("取消了更新：Release 资产缺少 digest")
+			return
+		}
 
-		path, err := downloadToTemp(rawURL, a.st)
+		path, err := downloadToTemp(rawURL, digest, a.st)
 		if err != nil {
 			a.st.finishUpdateDownload(describeDownloadError(err))
 			a.log.Warn("下载更新失败：%s", maskSecrets(err.Error()))

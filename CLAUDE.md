@@ -43,11 +43,12 @@ ISCC.exe installer\guatnet.iss        # 输出到 dist\
   - `go runUI()`：`runtime.LockOSThread` 后创建 WebView2 窗口（窗口与消息循环必须同线程）
 - 启动时用 `Local\GuatNet-single-instance` 命名互斥量保证单实例（`singleinstance_windows.go`），第二个实例会把已有窗口叫到前台后退出
 - 启动约 3 秒后在后台检查一次 GitHub Release（`update.go`），失败静默；启动自动检查发现新版时前端弹一次窗（每次启动最多一次），手动检查只更新关于页；用户确认后应用内下载 setup 并启动安装程序，不打开浏览器
+- 应用内更新的安全校验：安装包地址只允许 GitHub 的 HTTPS 域名（重定向也逐跳校验）；下载完必须与 Release API 资产自带的 `digest`（`sha256:<hex>`）一致，没有摘要或摘要不符就拒绝执行并删掉临时文件。发布上传资产后 GitHub 会自动给出该字段，不需要额外文件
 - 前端是单文件 `ui/index.html`，无构建步骤、无 npm 依赖
 - 跨线程共享状态只有两处，新增共享数据必须走锁：
   - `App.cfg`（`sync.RWMutex`，`Config()` / `setConfig()`）
   - `AppState`（`sync.Mutex`，状态、在线时长、重连次数、错误、日志环形缓冲 `maxLogLines=200`）
-- 平台相关代码用 `//go:build windows` 隔离：`win32.go`（user32/dwmapi syscall）、`autostart_windows.go`、`webview_ui.go`
+- 平台相关代码用 `//go:build windows` 隔离：`win32.go`（user32/dwmapi syscall）、`autostart_windows.go`、`secret_windows.go`（DPAPI 密码加解密）、`webview_ui.go`
 
 ### 前后端通信（`webview_ui.go`）
 
@@ -59,7 +60,7 @@ ISCC.exe installer\guatnet.iss        # 输出到 dist\
 | `save` | 接收 JSON 保存配置，成功后立刻 `Force()` 重新认证；`password` 缺失=保持，空串=清空 |
 | `password` | 按需返回已保存密码（打开设置时调用，不进每秒快照） |
 | `checkUpdate` | 手动检查 GitHub 最新 Release |
-| `downloadUpdate` | 下载 setup 到临时目录，成功后启动安装程序并退出（见 `update.go`） |
+| `downloadUpdate` | 下载 setup 到临时目录并校验 SHA-256，成功后启动安装程序并退出（见 `update.go`） |
 | `reconnect` | `App.Force()` |
 | `drag` / `minimize` / `hide` / `quit` | 无边框窗口控制 |
 | `openURL` | 仅允许 `https://github.com/` 前缀 |
@@ -75,9 +76,11 @@ ISCC.exe installer\guatnet.iss        # 输出到 dist\
 - 探测**不用** `generate_204`：连手机热点也会返回 204，会被误判成已联网。改为请求网关首页，用页面里的 `uid`（或注销页标题）判断会话，得到三态：`campusUnreachable` / `campusLoggedOut` / `campusLoggedIn`
 - **会话账号核对**（`account.go`）：门户首页的 `uid` 就是会话账号。`campusLoggedIn` 时用 `sessionMismatch()` 和配置账号比对（去空白、忽略大小写、丢掉 `@` 后缀）；不一致只提示不自动顶号：状态卡变黄、打码显示他人账号、前端每次启动弹一次确认框，用户点「用本机账号重新认证」才走 `Force()`。提交认证后 `mismatchGrace=30s` 内不判定不一致，避免门户还没刷新就误报
 - 门户对短时间重复登录会强制注销并冷却，因此：
-  - `minLoginGap=45s` 内不重复提交认证
-  - 认证成功后要等门户生效（`verifyTries × verifyGap`）再下结论，期间探测失败不代表认证失败
-  - 失败重试带指数退避（5s 起，封顶 `maxBackoff=30s`，`maxLoginTry=6` 次）
+  - `minLoginGap=45s` 内不重复提交认证：**每次真实 HTTP 提交**前都由 `tryLogin` 检查 `cooldownRemaining()`（`lastLogin` 在提交时更新）；`tryLogin` 一次只提交一次，重试靠 daemon 下一轮探测重新进入，所以不会绕过冷却
+  - 门户明确返回业务拒绝（`result` 非 1，如密码错误）后 `loginRejected=true`，**暂停自动重试**；只有用户改配置（`loginRejectCfg` 与当前配置不同）或主动 `Force()` 才再试一次。网络错误/HTTP 非 200/无 `result` 的异常页面按临时故障处理，冷却后继续尝试
+  - 认证成功后要等门户生效（`verifyTries × verifyGap`）再下结论，期间探测失败不代表认证失败；复探必须用 `probeResult.belongsToAccount(cfg.Account)` 确认会话账号属于本机（`uid` 为空/仅注销页标题时沿用旧逻辑视为在线）
+  - `Force` 分支在账号或密码为空时直接跳过认证；`waitVerify` 的复探等待可被 `Force()` 提前唤醒（信号会放回队列交给主循环）
+  - daemon 顶部与 `Force` 分支都维护状态：冷却/门户不可达时按探测结果把状态设为离线或在线，并保留 `lastError`（`setStatus` 不再清错误；前端在线时若 `lastError` 非空也显示它）
 - 明文密码只允许出现在 `buildURL()` 发出的请求里；写日志一律用 `maskedURL()`
 
 ### 配置与存储（`config.go`）
@@ -86,8 +89,9 @@ ISCC.exe installer\guatnet.iss        # 输出到 dist\
   - **便携模式**：exe 同目录已存在 `config.json` → 配置和日志都放 exe 目录（绿色版/调试）
   - **安装模式**：否则写 `%APPDATA%\guatnet\`（`Program Files` 只读）
 - 保存用 `.tmp` + rename 原子写入；`normalize()` 负责补默认值
+- 密码在磁盘上使用 Windows DPAPI（`CryptProtectData`，当前用户作用域）加密，写入 `passwordEnc`（`dpapi:v1:<base64>`），明文 `password` 字段恒为空串；加密失败直接报错、绝不退化成写明文。旧版明文 `password` 仍可读入（`legacyPassword` 标记），启动后立刻重新保存迁移。`secret_windows.go` 负责加解密
 - `jsVersion` / `probeURL` / `failThreshold` / `portalPort` 已废弃，仅为兼容旧配置保留，不要再扩展或依赖；认证固定走 80 端口 `/drcom/login`
-- 开机自启写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`；`autoStartEnabled()` 会把注册表值和当前 exe 路径比对，换了安装位置就视为未启用
+- 开机自启写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`；`autoStartEnabled()` 会把注册表值和当前 exe 路径比对，换了安装位置就视为未启用。卸载脚本 `CurUninstallStepChanged` 会无条件删掉该值（覆盖"安装时没勾选、之后在通用设置里开启"的情况）
 
 ### Windows 细节（`win32.go`）
 
@@ -98,7 +102,7 @@ ISCC.exe installer\guatnet.iss        # 输出到 dist\
 
 ## 注意事项
 
-- 账号密码只存在于 `%APPDATA%\guatnet\`，绝不写进代码、日志或提交
+- 账号密码只存在于 `%APPDATA%\guatnet\`（便携模式在 exe 目录），密码加密存储，绝不写进代码、日志或提交
 - 文档和截图里的账号一律用假号（如 `202400000000`）
 - 仓库根目录的 `guatnet.exe`、`dist/`、`config.json`、`*.log` 都是构建产物或本地数据，已被 gitignore，不要提交
 - 已知限制：Alt+F4 关窗会销毁 WebView；只适配 Dr.COM，换认证系统需改 `auth.go` 的接口与参数
