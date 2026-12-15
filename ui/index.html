@@ -111,6 +111,8 @@
   .sheet.open{transform:translateY(0)}
   .sheet h2{font-size:13px;font-weight:600;letter-spacing:.08em;display:flex;align-items:center;gap:4px}
   .sheet h2 #btnBack{margin-left:-5px}
+  #dragbar{cursor:grab}
+  .sheet > h2{cursor:grab}
   .field{display:flex;flex-direction:column;gap:4px}
   .field label{font-size:11px;color:var(--gray);letter-spacing:.08em}
   .field input{
@@ -501,11 +503,12 @@ function setPwdVisible(v){
 $('btnEye').onclick = () => setPwdVisible(!pwdVisible);
 
 /* 拖动窗口 */
-/* 拖动窗口：标题栏 + 状态卡 + 信息区都能拖；
-   日志区要能选字、表单要能输入，所以排除掉 */
+/* 拖动窗口：标题栏 + 状态卡 + 信息区都能拖；设置页打开时顶部标题栏仍可拖，
+   「设置」标题行也能拖。日志区要能选字、表单要能输入，所以排除掉 */
 function tryDrag(e){
-  if (sheetOpen) return;
-  if (e.target.closest('button,input,select,textarea,a,.logs,.sheet')) return;
+  if (e.button !== 0) return;
+  if (e.target.closest('button,input,select,textarea,a,.logs')) return;
+  if (e.target.closest('.sheet') && !e.target.closest('.sheet > h2')) return;
   app.drag();
 }
 $('dragbar').addEventListener('mousedown', tryDrag);
