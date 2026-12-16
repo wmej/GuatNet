@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -138,7 +139,7 @@ func TestDownloadToTemp(t *testing.T) {
 
 	st := newAppState()
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(payload))
-	path, err := downloadToTemp(srv.URL+"/GuatNet-v1-win-x64-setup.exe", digest, st)
+	path, err := downloadToTemp([]string{srv.URL + "/GuatNet-v1-win-x64-setup.exe"}, digest, st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +161,7 @@ func TestDownloadToTempRejectsTinyFile(t *testing.T) {
 	defer srv.Close()
 
 	dummyDigest := "sha256:" + strings.Repeat("0", 64)
-	if _, err := downloadToTemp(srv.URL+"/tiny-setup.exe", dummyDigest, newAppState()); err == nil {
+	if _, err := downloadToTemp([]string{srv.URL + "/tiny-setup.exe"}, dummyDigest, newAppState()); err == nil {
 		t.Fatal("过小的文件应被拒绝")
 	}
 }
@@ -174,7 +175,7 @@ func TestDownloadToTempRejectsDigestMismatch(t *testing.T) {
 
 	name := "GuatNet-test-badhash-setup.exe"
 	badDigest := "sha256:" + strings.Repeat("0", 64)
-	if _, err := downloadToTemp(srv.URL+"/"+name, badDigest, newAppState()); err == nil ||
+	if _, err := downloadToTemp([]string{srv.URL + "/" + name}, badDigest, newAppState()); err == nil ||
 		!strings.Contains(err.Error(), "SHA-256 校验失败") {
 		t.Fatalf("应拒绝摘要不匹配的文件，实际：%v", err)
 	}
@@ -204,6 +205,8 @@ func TestIsAllowedDownloadURL(t *testing.T) {
 		"https://github.com/wmej/GuatNet/releases/download/v1/x-setup.exe",
 		"https://objects.githubusercontent.com/github-production-release-asset/x",
 		"https://release-assets.githubusercontent.com/x",
+		"https://gh-proxy.com/https://github.com/wmej/GuatNet/releases/download/v1/x-setup.exe",
+		"https://gh-proxy.org/https://api.github.com/repos/wmej/GuatNet/releases/latest",
 	} {
 		if !isAllowedDownloadURL(ok) {
 			t.Errorf("应允许 %q", ok)
@@ -216,11 +219,142 @@ func TestIsAllowedDownloadURL(t *testing.T) {
 		"https://github.com@evil.example/x-setup.exe",
 		"https://github.com:444/x-setup.exe",
 		"https://objects.githubusercontent.com.evil.example/x",
+		"https://gh-proxy.com.evil.example/https://github.com/x-setup.exe",
 		"not a url",
 	} {
 		if isAllowedDownloadURL(bad) {
 			t.Errorf("应拒绝 %q", bad)
 		}
+	}
+}
+
+func TestBuildDownloadCandidatesUsesProxyFirst(t *testing.T) {
+	old := append([]string(nil), ghProxyBases...)
+	ghProxyBases = []string{"https://gh-proxy.com", "https://gh-proxy.org/"}
+	defer func() { ghProxyBases = old }()
+
+	assetURL := "https://github.com/wmej/GuatNet/releases/download/v1.0.13/GuatNet-v1.0.13-win-x64-setup.exe"
+	got := buildDownloadCandidates(assetURL)
+	want := []string{
+		"https://gh-proxy.com/" + assetURL,
+		"https://gh-proxy.org/" + assetURL,
+		assetURL,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("候选数量 = %d, want %d：%v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("候选[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	if got := buildDownloadCandidates("https://evil.example/setup.exe"); len(got) != 0 {
+		t.Fatalf("非 GitHub 地址不应生成候选：%v", got)
+	}
+}
+
+func TestFetchUpdateReleasePrefersProxy(t *testing.T) {
+	var proxyHits, githubHits int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&proxyHits, 1)
+		_, _ = w.Write([]byte(`{"tag_name":"v9.9.9","assets":[]}`))
+	}))
+	defer proxy.Close()
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&githubHits, 1)
+		_, _ = w.Write([]byte(`{"tag_name":"v8.8.8","assets":[]}`))
+	}))
+	defer github.Close()
+
+	oldAPI := latestReleaseAPI
+	oldBases := append([]string(nil), ghProxyBases...)
+	latestReleaseAPI = github.URL
+	ghProxyBases = []string{proxy.URL}
+	defer func() { latestReleaseAPI = oldAPI; ghProxyBases = oldBases }()
+
+	rel, channel, err := fetchUpdateRelease()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.TagName != "v9.9.9" {
+		t.Fatalf("应使用代理返回的版本，实际：%q", rel.TagName)
+	}
+	if channel == updateChannelGitHub {
+		t.Fatalf("命中的应是代理通道，实际：%q", channel)
+	}
+	if got := atomic.LoadInt32(&proxyHits); got != 1 {
+		t.Fatalf("代理请求次数 = %d, want 1", got)
+	}
+	if got := atomic.LoadInt32(&githubHits); got != 0 {
+		t.Fatalf("代理成功时不应再请求 GitHub 直连，实际 %d 次", got)
+	}
+}
+
+func TestFetchUpdateReleaseFallsBackToGitHub(t *testing.T) {
+	var proxyHits, githubHits int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&proxyHits, 1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&githubHits, 1)
+		_, _ = w.Write([]byte(`{"tag_name":"v9.9.9","assets":[]}`))
+	}))
+	defer github.Close()
+
+	oldAPI := latestReleaseAPI
+	oldBases := append([]string(nil), ghProxyBases...)
+	latestReleaseAPI = github.URL
+	ghProxyBases = []string{proxy.URL}
+	defer func() { latestReleaseAPI = oldAPI; ghProxyBases = oldBases }()
+
+	rel, channel, err := fetchUpdateRelease()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.TagName != "v9.9.9" || channel != updateChannelGitHub {
+		t.Fatalf("应回退到 GitHub 直连，得到 tag=%q channel=%q", rel.TagName, channel)
+	}
+	if got := atomic.LoadInt32(&proxyHits); got != 1 {
+		t.Fatalf("代理请求次数 = %d, want 1", got)
+	}
+	if got := atomic.LoadInt32(&githubHits); got != 1 {
+		t.Fatalf("GitHub 直连请求次数 = %d, want 1", got)
+	}
+}
+
+func TestDownloadToTempFallsBackToSecondURL(t *testing.T) {
+	payload := make([]byte, 1<<20+1)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer bad.Close()
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer good.Close()
+
+	name := "GuatNet-test-fallback-setup.exe"
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(payload))
+	path, err := downloadToTemp([]string{
+		bad.URL + "/" + name,
+		good.URL + "/" + name,
+	}, digest, newAppState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(path)
+
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != int64(len(payload)) {
+		t.Fatalf("大小 = %d, want %d", fi.Size(), len(payload))
 	}
 }
 

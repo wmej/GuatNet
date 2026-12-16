@@ -42,8 +42,10 @@ ISCC.exe installer\guatnet.iss        # 输出到 dist\
   - `go a.daemon()`：探测 → 认证 → 保活循环
   - `go runUI()`：`runtime.LockOSThread` 后创建 WebView2 窗口（窗口与消息循环必须同线程）
 - 启动时用 `Local\GuatNet-single-instance` 命名互斥量保证单实例（`singleinstance_windows.go`），第二个实例会把已有窗口叫到前台后退出
-- 启动约 3 秒后在后台检查一次 GitHub Release（`update.go`），失败静默；启动自动检查发现新版时前端弹一次窗（每次启动最多一次），手动检查只更新关于页；用户确认后应用内下载 setup 并启动安装程序，不打开浏览器
-- 应用内更新的安全校验：安装包地址只允许 GitHub 的 HTTPS 域名（重定向也逐跳校验）；下载完必须与 Release API 资产自带的 `digest`（`sha256:<hex>`）一致，没有摘要或摘要不符就拒绝执行并删掉临时文件。发布上传资产后 GitHub 会自动给出该字段，不需要额外文件
+- 启动约 3 秒后在后台检查一次更新（`update.go`），失败静默；启动自动检查发现新版时前端弹一次窗（每次启动最多一次），手动检查只更新关于页；用户确认后应用内下载 setup 并启动安装程序，不打开浏览器
+- 更新通道顺序（`update.go` 的 `ghProxyBases` / `updateSources()`）：**gh-proxy.com → gh-proxy.org → GitHub 直连**。前两个是第三方 GitHub 加速代理，不是 GitHub 官方服务；每个源单次超时 5 秒。检查通过 `https://gh-proxy.com/https://api.github.com/...` 转发，下载通过 `https://gh-proxy.com/https://github.com/...` 转发
+- 应用内更新的安全校验：`isAllowedDownloadURL` 只允许 GitHub 官方 HTTPS 域名和 `ghProxyBases` 里的代理域名（重定向也逐跳校验）；`buildDownloadCandidates` 为资产地址生成 `[gh-proxy.com, gh-proxy.org, GitHub直连]` 候选，`downloadToTemp` 依次尝试并用同一份期望摘要校验；摘要来自命中的 Release API 响应（经代理时即代理转发的内容），没有摘要或不符就拒绝执行并删掉临时文件
+- **披露要求**：使用第三方代理必须在首次使用须知、设置「关于」页隐私说明、更新提示和 README 里说明——代理会看到 IP、User-Agent 和访问的 GitHub URL，但更新请求不带账号密码；界面会显示本次命中的线路（`updateChannel` 状态字段）
 - 前端是单文件 `ui/index.html`，无构建步骤、无 npm 依赖
 - 跨线程共享状态只有两处，新增共享数据必须走锁：
   - `App.cfg`（`sync.RWMutex`，`Config()` / `setConfig()`）
@@ -59,8 +61,8 @@ ISCC.exe installer\guatnet.iss        # 输出到 dist\
 | `state` | 返回 `uiState` JSON 快照（`state.go`，字段名须与 index.html 一致） |
 | `save` | 接收 JSON 保存配置，成功后立刻 `Force()` 重新认证；`password` 缺失=保持，空串=清空 |
 | `password` | 按需返回已保存密码（打开设置时调用，不进每秒快照） |
-| `checkUpdate` | 手动检查 GitHub 最新 Release |
-| `downloadUpdate` | 下载 setup 到临时目录并校验 SHA-256，成功后启动安装程序并退出（见 `update.go`） |
+| `checkUpdate` | 手动检查最新 Release（gh-proxy → GitHub 直连） |
+| `downloadUpdate` | 按候选地址下载 setup 到临时目录并校验 SHA-256，成功后启动安装程序并退出（见 `update.go`） |
 | `reconnect` | `App.Force()` |
 | `drag` / `minimize` / `hide` / `quit` | 无边框窗口控制 |
 | `openURL` | 仅允许 `https://github.com/` 前缀 |

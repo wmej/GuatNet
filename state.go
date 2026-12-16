@@ -39,8 +39,9 @@ type AppState struct {
 	updating     bool
 	updStatus    updateStatus
 	updLatest    string
-	updURL       string // 安装包下载地址
-	updDigest    string // GitHub Release 资产的摘要，形如 sha256:<hex>
+	updChannel   string   // 成功检查更新时的线路：github / gh-proxy.com / gh-proxy.org
+	updURLs      []string // 安装包下载候选地址，按优先顺序
+	updDigest    string   // 安装包摘要，形如 sha256:<hex>
 	updErr       string
 	updAuto      bool   // 本次结果是否来自启动自动检查（决定要不要弹窗）
 	updProgress  int    // 下载进度 0–100，0 表示未知
@@ -132,12 +133,13 @@ func (s *AppState) beginUpdateCheck() bool {
 	s.updating = true
 	s.updStatus = updChecking
 	s.updErr = ""
+	s.updChannel = ""
 	return true
 }
 
 // finishUpdateCheck 写入检查结果。
 // 注意：调用方不要在持锁时写日志（logger 会再拿这把锁）。
-func (s *AppState) finishUpdateCheck(latest, url, digest string, hasNewer bool, failMsg string, manual bool) {
+func (s *AppState) finishUpdateCheck(latest, channel string, urls []string, digest string, hasNewer bool, failMsg string, manual bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.updating = false
@@ -145,8 +147,9 @@ func (s *AppState) finishUpdateCheck(latest, url, digest string, hasNewer bool, 
 
 	switch {
 	case failMsg != "":
-		s.updURL = ""
+		s.updURLs = nil
 		s.updDigest = ""
+		s.updChannel = ""
 		// 启动检查失败保持静默，手动检查才把原因展示出来
 		if manual {
 			s.updStatus = updFailed
@@ -159,14 +162,16 @@ func (s *AppState) finishUpdateCheck(latest, url, digest string, hasNewer bool, 
 	case hasNewer:
 		s.updStatus = updAvailable
 		s.updLatest = latest
-		s.updURL = url
+		s.updChannel = channel
+		s.updURLs = append([]string(nil), urls...)
 		s.updDigest = digest
 		s.updErr = ""
 		s.updProgress = 0
 	default:
 		s.updStatus = updLatest
 		s.updLatest = latest
-		s.updURL = ""
+		s.updChannel = channel
+		s.updURLs = nil
 		s.updDigest = ""
 		s.updErr = ""
 		s.updProgress = 0
@@ -206,11 +211,11 @@ func (s *AppState) finishUpdateDownload(failMsg string) {
 	s.updProgress = 0
 }
 
-// updateDownloadTarget 返回检查结果里的安装包地址和期望的 SHA-256 摘要。
-func (s *AppState) updateDownloadTarget() (string, string) {
+// updateDownloadTarget 返回检查结果里的安装包下载候选（按优先顺序）和期望的 SHA-256 摘要。
+func (s *AppState) updateDownloadTarget() ([]string, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.updURL, s.updDigest
+	return append([]string(nil), s.updURLs...), s.updDigest
 }
 
 func (s *AppState) addLog(line string) {
@@ -239,6 +244,7 @@ type uiState struct {
 	UpdateStatus    string   `json:"updateStatus"`
 	UpdateVersion   string   `json:"updateVersion"`
 	UpdateURL       string   `json:"updateUrl"`
+	UpdateChannel   string   `json:"updateChannel"`
 	UpdateError     string   `json:"updateError"`
 	UpdateAuto      bool     `json:"updateAuto"`
 	UpdateProgress  int      `json:"updateProgress"`
@@ -259,6 +265,11 @@ func (s *AppState) snapshot(cfg Config) uiState {
 	logs := make([]string, len(s.logs))
 	copy(logs, s.logs)
 
+	var firstURL string
+	if len(s.updURLs) > 0 {
+		firstURL = s.updURLs[0]
+	}
+
 	return uiState{
 		Status:          string(s.status),
 		Account:         cfg.Account,
@@ -273,7 +284,8 @@ func (s *AppState) snapshot(cfg Config) uiState {
 		FirstRun:        !cfg.FirstRunDone,
 		UpdateStatus:    string(s.updStatus),
 		UpdateVersion:   s.updLatest,
-		UpdateURL:       s.updURL,
+		UpdateURL:       firstURL,
+		UpdateChannel:   s.updChannel,
 		UpdateError:     s.updErr,
 		UpdateAuto:      s.updAuto,
 		UpdateProgress:  s.updProgress,

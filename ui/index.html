@@ -376,7 +376,9 @@
         </div>
         <button type="button" class="linkbtn" id="btnUpdAction" data-mode="check">检查更新</button>
       </div>
-      <div class="hint">启动约 3 秒后自动检查一次；更新需要你点击后才会下载并启动安装程序。</div>
+      <div class="hint">启动约 3 秒后自动检查一次；更新需要你点击后才会下载并启动安装程序。<br>
+      更新请求优先经过第三方加速代理 gh-proxy（gh-proxy.com / gh-proxy.org），失败时直连 GitHub；代理只转发公开的版本与安装包请求，收不到账号和密码。</div>
+      <div class="hint" id="updChannelHint"></div>
 
       <div class="notice">
         <b>本程序不是学校官方软件。</b>
@@ -386,7 +388,8 @@
       <div class="about-sec">
         <b>隐私说明</b>
         <p>账号和密码只保存在本机配置 <code>config.json</code>（默认在 <code>%APPDATA%\guatnet\</code>，便携模式在 exe 同目录），密码用 Windows DPAPI 加密后保存，不会上传到任何服务器，程序也没有统计、埋点或远程上报。<br>
-        运行时的网络请求只有两类：向你在「通用设置」里填写的校内认证网关（通常是 10.x 内网地址）提交登录参数；以及启动约 3 秒后或手动点击「检查更新」时，读取 GitHub 公开 Release 的版本信息；确认更新时从 GitHub 下载安装包（先校验 SHA-256）。不上传账号、密码或使用数据。<br>
+        运行时的网络请求只有两类：向你在「通用设置」里填写的校内认证网关（通常是 10.x 内网地址）提交登录参数；以及启动约 3 秒后或手动点击「检查更新」时，读取 GitHub 公开 Release 的版本信息；确认更新时下载安装包（先校验 SHA-256）。<br>
+        为了在校园网内也能访问，检查更新和下载会优先经过第三方 GitHub 加速代理 gh-proxy（gh-proxy.com / gh-proxy.org）；代理能看到你的 IP、User-Agent 和被访问的 GitHub URL，但不会收到账号或密码。代理不可用时会直连 GitHub。不上传账号、密码或使用数据。<br>
         日志文件同样只存在本机，且其中密码一律显示为 <code>***</code>。</p>
       </div>
 
@@ -426,7 +429,7 @@
       GuatNet 由在校学生个人开发，与学校、网络信息中心及运营商均无隶属或授权关系。使用前请自行判断是否符合学校的网络使用规定。
     </div>
     <p>账号和密码只保存在本机配置 <code>config.json</code>（默认在 <code>%APPDATA%\guatnet\</code>，便携模式在 exe 同目录），密码用 Windows DPAPI 加密后保存，不会上传到任何服务器，程序也没有统计或远程上报。<br>
-    对外请求只有两类：向你在「通用设置」里填写的校内认证网关提交登录参数；以及检查更新、下载更新时访问 GitHub 公开 Release。日志只存在本机，其中密码一律显示为 <code>***</code>。</p>
+    对外请求只有两类：向你在「通用设置」里填写的校内认证网关提交登录参数；以及检查更新、下载更新时访问 GitHub 公开 Release。检查更新和下载会优先经过第三方 GitHub 加速代理 gh-proxy（gh-proxy.com / gh-proxy.org），代理会看到你的 IP、User-Agent 和访问的 GitHub URL，不会收到账号或密码；代理不可用时直连 GitHub。下载的安装包会校验 SHA-256 后才运行。日志只存在本机，其中密码一律显示为 <code>***</code>。</p>
     <div class="msg" id="frMsg" role="alert"></div>
     <div class="btns">
       <button class="act primary" id="frOk">我知道了</button>
@@ -440,6 +443,7 @@
     <h3 id="updateTitle">发现新版本</h3>
     <p id="updMsg">当前版本 <code>v{{VERSION}}</code>，最新版本 <code id="updNewVer">v—</code>。<br>
     更新只替换程序本身，不会改动你的账号和配置。</p>
+    <div class="hint" style="margin-bottom:10px">下载会优先经过第三方加速代理 gh-proxy（gh-proxy.com / gh-proxy.org），失败时直连 GitHub；安装包会先校验 SHA-256。</div>
     <div class="btns">
       <button class="act ghost" id="updLater">稍后</button>
       <button class="act primary" id="updGo">下载并安装</button>
@@ -824,6 +828,15 @@ function renderUpdate(s){
   btn.dataset.mode = mode;
   btn.disabled = disabled;
   $('btnSet').classList.toggle('has-update', status === 'available');
+
+  const channelNames = {
+    'github': 'GitHub 直连',
+    'gh-proxy.com': 'gh-proxy.com 加速代理',
+    'gh-proxy.org': 'gh-proxy.org 加速代理'
+  };
+  $('updChannelHint').textContent = s.updateChannel
+    ? '本次更新线路：' + (channelNames[s.updateChannel] || s.updateChannel) + '。'
+    : '';
 
   // 只有启动自动检查发现新版才弹窗；手动检查时用户已经在关于页看到了
   if (status === 'available' && s.updateAuto && !updatePopupShown && !document.querySelector('.modal.show')) {
